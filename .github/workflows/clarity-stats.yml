@@ -1,0 +1,67 @@
+# Annexa – daily team usage from Microsoft Clarity
+# Runs once a day (00:10 India time), asks Clarity for the last 24 hours
+# and adds the numbers to annexa-stats.json, which Annexa's "Team usage" tab reads.
+# The Clarity API token is kept as a repository secret named CLARITY_TOKEN.
+name: Annexa team usage
+
+on:
+  schedule:
+    - cron: '40 18 * * *'     # 18:40 UTC = 00:10 IST
+  workflow_dispatch:           # "Run workflow" button for a manual run
+
+permissions:
+  contents: write
+
+concurrency:
+  group: annexa-team-usage
+  cancel-in-progress: false
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get yesterday's numbers from Clarity
+        env:
+          CLARITY_TOKEN: ${{ secrets.CLARITY_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys, urllib.request, urllib.error, datetime
+          tok = os.environ.get('CLARITY_TOKEN', '').strip()
+          if not tok:
+              sys.exit('The CLARITY_TOKEN secret is missing. Add it in Settings > Secrets and variables > Actions.')
+          url = 'https://www.clarity.ms/export-data/api/v1/project-live-insights?numOfDays=1'
+          req = urllib.request.Request(url, headers={'Authorization': 'Bearer ' + tok, 'Content-Type': 'application/json'})
+          try:
+              with urllib.request.urlopen(req, timeout=60) as r:
+                  raw = json.load(r)
+          except urllib.error.HTTPError as e:
+              sys.exit(f'Clarity said {e.code}: {e.read()[:300]!r}. 401/403 = token wrong or expired; 429 = daily limit (10 calls) used up.')
+          # keep the file small: at most 50 rows per metric
+          for m in raw if isinstance(raw, list) else []:
+              if isinstance(m.get('information'), list):
+                  m['information'] = m['information'][:50]
+          ist = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+          now = datetime.datetime.now(ist)
+          day = (now - datetime.timedelta(hours=12)).date().isoformat()   # the India day that just ended
+          path = 'annexa-stats.json'
+          try:
+              data = json.load(open(path, encoding='utf8'))
+          except Exception:
+              data = {'v': 1, 'project': 'zpi44i20mo', 'days': {}}
+          data.setdefault('days', {})[day] = {'raw': raw, 'fetched': now.isoformat(timespec='minutes'),
+                                              'manual': os.environ.get('GITHUB_EVENT_NAME') == 'workflow_dispatch'}
+          keep = sorted(data['days'])[-400:]                              # about 13 months of history
+          data['days'] = {k: data['days'][k] for k in keep}
+          data['updated'] = now.isoformat(timespec='minutes')
+          json.dump(data, open(path, 'w', encoding='utf8'), separators=(',', ':'))
+          print('Saved', day, '-', len(raw) if isinstance(raw, list) else 0, 'metrics')
+          PY
+
+      - name: Save to the repository
+        run: |
+          git config user.name  "annexa-bot"
+          git config user.email "annexa-bot@users.noreply.github.com"
+          git add annexa-stats.json
+          git diff --cached --quiet || (git commit -m "Team usage $(date -u +%F)" && git push)
