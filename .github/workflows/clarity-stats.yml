@@ -1,13 +1,16 @@
-# Annexa – daily team usage from Microsoft Clarity
-# Runs once a day (00:10 India time), asks Clarity for the last 24 hours
-# and adds the numbers to annexa-stats.json, which Annexa's "Team usage" tab reads.
+# Annexa – team usage from Microsoft Clarity
+# Clarity allows 10 API calls per project per day. This uses 8 of them:
+# it runs every 3 hours (00:10, 03:10, 06:10 … 21:10 India time) and keeps
+# 2 calls spare for manual "Run workflow" checks.
+#   • every run  → refreshes "live" (the last 24 hours) in annexa-stats.json
+#   • 00:10 run  → also saves the day that just ended, so history builds up
 # The Clarity API token is kept as a repository secret named CLARITY_TOKEN.
 name: Annexa team usage
 
 on:
   schedule:
-    - cron: '40 18 * * *'     # 18:40 UTC = 00:10 IST
-  workflow_dispatch:           # "Run workflow" button for a manual run
+    - cron: '40 0,3,6,9,12,15,18,21 * * *'   # UTC times = 06:10, 09:10, … 03:10 IST
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -22,7 +25,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Get yesterday's numbers from Clarity
+      - name: Get the last 24 hours from Clarity
         env:
           CLARITY_TOKEN: ${{ secrets.CLARITY_TOKEN }}
         run: |
@@ -37,26 +40,30 @@ jobs:
               with urllib.request.urlopen(req, timeout=60) as r:
                   raw = json.load(r)
           except urllib.error.HTTPError as e:
-              sys.exit(f'Clarity said {e.code}: {e.read()[:300]!r}. 401/403 = token wrong or expired; 429 = daily limit (10 calls) used up.')
-          # keep the file small: at most 50 rows per metric
+              sys.exit(f'Clarity said {e.code}: {e.read()[:300]!r}. 401/403 = token wrong or expired; 429 = the 10 calls for today are used up.')
           for m in raw if isinstance(raw, list) else []:
               if isinstance(m.get('information'), list):
-                  m['information'] = m['information'][:50]
+                  m['information'] = m['information'][:50]        # keep the file small
           ist = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
           now = datetime.datetime.now(ist)
-          day = (now - datetime.timedelta(hours=12)).date().isoformat()   # the India day that just ended
           path = 'annexa-stats.json'
           try:
               data = json.load(open(path, encoding='utf8'))
           except Exception:
-              data = {'v': 1, 'project': 'zpi44i20mo', 'days': {}}
-          data.setdefault('days', {})[day] = {'raw': raw, 'fetched': now.isoformat(timespec='minutes'),
-                                              'manual': os.environ.get('GITHUB_EVENT_NAME') == 'workflow_dispatch'}
-          keep = sorted(data['days'])[-400:]                              # about 13 months of history
+              data = {'v': 2, 'project': 'zpi44i20mo', 'days': {}}
+          data['v'] = 2
+          data.setdefault('days', {})
+          data['live'] = {'raw': raw, 'fetched': now.isoformat(timespec='minutes')}
+          # The first run after midnight (scheduled for 00:10, GitHub may start it a little late)
+          # covers the India day that just ended: keep it as that day's figures.
+          yday = (now - datetime.timedelta(days=1)).date().isoformat()
+          if now.hour < 3 and os.environ.get('GITHUB_EVENT_NAME') == 'schedule':
+              data['days'][yday] = {'raw': raw, 'fetched': now.isoformat(timespec='minutes')}
+          keep = sorted(data['days'])[-400:]                        # about 13 months of history
           data['days'] = {k: data['days'][k] for k in keep}
           data['updated'] = now.isoformat(timespec='minutes')
           json.dump(data, open(path, 'w', encoding='utf8'), separators=(',', ':'))
-          print('Saved', day, '-', len(raw) if isinstance(raw, list) else 0, 'metrics')
+          print('Saved live figures', '(and the day ' + yday + ')' if yday in data['days'] and data['days'][yday]['fetched'] == data['live']['fetched'] else '')
           PY
 
       - name: Save to the repository
@@ -64,4 +71,4 @@ jobs:
           git config user.name  "annexa-bot"
           git config user.email "annexa-bot@users.noreply.github.com"
           git add annexa-stats.json
-          git diff --cached --quiet || (git commit -m "Team usage $(date -u +%F)" && git push)
+          git diff --cached --quiet || (git commit -m "Team usage $(date -u +'%F %H:%M') UTC" && git pull --rebase && git push)
