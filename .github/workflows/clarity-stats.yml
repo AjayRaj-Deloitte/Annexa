@@ -1,5 +1,6 @@
 # Annexa – team usage from Microsoft Clarity
-# Clarity allows 10 API calls per project per day. This uses 8 of them:
+# Clarity allows 10 API calls per project per day.
+# Unique people: Annexa briefly shows ?u=<scrambled code of the user's name>; every code seen is kept in "users". This uses 8 of them:
 # it runs every 3 hours (00:10, 03:10, 06:10 … 21:10 India time) and keeps
 # 2 calls spare for manual "Run workflow" checks.
 #   • every run  → refreshes "live" (the last 24 hours) in annexa-stats.json
@@ -41,9 +42,21 @@ jobs:
                   raw = json.load(r)
           except urllib.error.HTTPError as e:
               sys.exit(f'Clarity said {e.code}: {e.read()[:300]!r}. 401/403 = token wrong or expired; 429 = the 10 calls for today are used up.')
+          import re
+          seen_today = set()
           for m in raw if isinstance(raw, list) else []:
-              if isinstance(m.get('information'), list):
-                  m['information'] = m['information'][:50]        # keep the file small
+              info = m.get('information')
+              if not isinstance(info, list):
+                  continue
+              if m.get('metricName') == 'PopularPages':
+                  for r in info:
+                      u = re.search(r'[?&]u=([0-9a-f]{6,16})', str(r.get('url', '')))
+                      if u:
+                          seen_today.add(u.group(1))
+                  # keep tool / job rows (and drop the per-person ?u= rows, so the file stays small)
+                  m['information'] = [r for r in info if not re.search(r'[?&]u=', str(r.get('url', '')))][:200]
+              else:
+                  m['information'] = info[:50]
           ist = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
           now = datetime.datetime.now(ist)
           path = 'annexa-stats.json'
@@ -51,8 +64,11 @@ jobs:
               data = json.load(open(path, encoding='utf8'))
           except Exception:
               data = {'v': 2, 'project': 'zpi44i20mo', 'days': {}}
-          data['v'] = 2
+          data['v'] = 3
           data.setdefault('days', {})
+          users = data.setdefault('users', {})           # scrambled code -> first day seen (no names are stored)
+          for c in seen_today:
+              users.setdefault(c, now.date().isoformat())
           data['live'] = {'raw': raw, 'fetched': now.isoformat(timespec='minutes')}
           # The first run after midnight (scheduled for 00:10, GitHub may start it a little late)
           # covers the India day that just ended: keep it as that day's figures.
@@ -63,6 +79,7 @@ jobs:
           data['days'] = {k: data['days'][k] for k in keep}
           data['updated'] = now.isoformat(timespec='minutes')
           json.dump(data, open(path, 'w', encoding='utf8'), separators=(',', ':'))
+          print('People seen in the last 24 hours:', len(seen_today), '| all time:', len(users))
           print('Saved live figures', '(and the day ' + yday + ')' if yday in data['days'] and data['days'][yday]['fetched'] == data['live']['fetched'] else '')
           PY
 
