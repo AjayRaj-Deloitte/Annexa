@@ -1,16 +1,14 @@
 # Annexa – team usage from Microsoft Clarity
-# Clarity allows 10 API calls per project per day.
-# Unique people: Annexa briefly shows ?u=<scrambled code of the user's name>; every code seen is kept in "users". This uses 8 of them:
-# it runs every 3 hours (00:10, 03:10, 06:10 … 21:10 India time) and keeps
-# 2 calls spare for manual "Run workflow" checks.
-#   • every run  → refreshes "live" (the last 24 hours) in annexa-stats.json
-#   • 00:10 run  → also saves the day that just ended, so history builds up
+# GitHub's timed runs are "best effort": many start late or are skipped. So this tries every hour,
+# and the script itself decides whether to refresh (at most once per 3.5 hours, and never more than
+# Clarity's 10 calls a day). History no longer depends on any single run happening at midnight:
+# every refresh adds the hours since the last one to the right days, reaching back up to 3 days.
 # The Clarity API token is kept as a repository secret named CLARITY_TOKEN.
 name: Annexa team usage
 
 on:
   schedule:
-    - cron: '40 0,3,6,9,12,15,18,21 * * *'   # UTC times = 06:10, 09:10, … 03:10 IST
+    - cron: '23 * * * *'
   workflow_dispatch:
 
 permissions:
@@ -26,61 +24,208 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Get the last 24 hours from Clarity
+      - name: Get figures from Clarity
         env:
           CLARITY_TOKEN: ${{ secrets.CLARITY_TOKEN }}
         run: |
+          if [ -z "$CLARITY_TOKEN" ]; then echo "The CLARITY_TOKEN secret is missing (Settings > Secrets and variables > Actions)."; exit 1; fi
           python3 - <<'PY'
-          import json, os, sys, urllib.request, urllib.error, datetime
-          tok = os.environ.get('CLARITY_TOKEN', '').strip()
-          if not tok:
-              sys.exit('The CLARITY_TOKEN secret is missing. Add it in Settings > Secrets and variables > Actions.')
-          url = 'https://www.clarity.ms/export-data/api/v1/project-live-insights?numOfDays=1'
-          req = urllib.request.Request(url, headers={'Authorization': 'Bearer ' + tok, 'Content-Type': 'application/json'})
+          import json, os, sys, re, math, urllib.request, urllib.error, datetime as dt
+
+          TOKEN = os.environ.get('CLARITY_TOKEN', '').strip()
+          EVENT = os.environ.get('GITHUB_EVENT_NAME', 'workflow_dispatch')
+          PATH = os.environ.get('STATS_PATH', 'annexa-stats.json')
+          IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
+          NOW = dt.datetime.now(IST)
+          if os.environ.get('FAKE_NOW'):
+              NOW = dt.datetime.fromisoformat(os.environ['FAKE_NOW'])
+          BUDGET = 10            # Clarity: 10 calls per project per day
+          SPACING_H = 3.5        # scheduled runs: at most one live refresh per 3.5 hours (keeps calls for history)
+          CODE = re.compile(r'^[0-9a-f]{10}$')
+
           try:
-              with urllib.request.urlopen(req, timeout=60) as r:
-                  raw = json.load(r)
-          except urllib.error.HTTPError as e:
-              sys.exit(f'Clarity said {e.code}: {e.read()[:300]!r}. 401/403 = token wrong or expired; 429 = the 10 calls for today are used up.')
-          import re
-          seen_today = set()
-          for m in raw if isinstance(raw, list) else []:
-              info = m.get('information')
-              if not isinstance(info, list):
-                  continue
-              if m.get('metricName') == 'PopularPages':
-                  for r in info:
-                      u = re.search(r'[?&]u=([0-9a-f]{6,16})', str(r.get('url', '')))
-                      if u:
-                          seen_today.add(u.group(1))
-                  # keep tool / job rows (and drop the per-person ?u= rows, so the file stays small)
-                  m['information'] = [r for r in info if not re.search(r'[?&]u=', str(r.get('url', '')))][:200]
-              else:
-                  m['information'] = info[:50]
-          ist = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
-          now = datetime.datetime.now(ist)
-          path = 'annexa-stats.json'
-          try:
-              data = json.load(open(path, encoding='utf8'))
+              data = json.load(open(PATH, encoding='utf8'))
           except Exception:
-              data = {'v': 2, 'project': 'zpi44i20mo', 'days': {}}
-          data['v'] = 3
+              data = {}
+          data['v'] = 4
+          data.setdefault('project', 'zpi44i20mo')
           data.setdefault('days', {})
-          users = data.setdefault('users', {})           # scrambled code -> first day seen (no names are stored)
-          for c in seen_today:
-              users.setdefault(c, now.date().isoformat())
-          data['live'] = {'raw': raw, 'fetched': now.isoformat(timespec='minutes')}
-          # The first run after midnight (scheduled for 00:10, GitHub may start it a little late)
-          # covers the India day that just ended: keep it as that day's figures.
-          yday = (now - datetime.timedelta(days=1)).date().isoformat()
-          if now.hour < 3 and os.environ.get('GITHUB_EVENT_NAME') == 'schedule':
-              data['days'][yday] = {'raw': raw, 'fetched': now.isoformat(timespec='minutes')}
-          keep = sorted(data['days'])[-400:]                        # about 13 months of history
+          data.setdefault('users', {})
+          calls = data.setdefault('calls', {})
+          uday = dt.datetime.now(dt.timezone.utc).date().isoformat() if not os.environ.get('FAKE_NOW') else NOW.astimezone(dt.timezone.utc).date().isoformat()
+          for k in list(calls):
+              if k != uday:
+                  del calls[k]
+          used = calls.get(uday, 0)
+
+          def left():
+              return BUDGET - calls.get(uday, 0)
+
+          def call(n, dim=None):
+              if left() <= 0:
+                  raise RuntimeError('budget')
+              calls[uday] = calls.get(uday, 0) + 1
+              if os.environ.get('FAKE_DIR'):                       # offline test
+                  f = os.path.join(os.environ['FAKE_DIR'], f'agg{n}{"_" + dim if dim else ""}.json')
+                  return json.load(open(f))
+              url = f'https://www.clarity.ms/export-data/api/v1/project-live-insights?numOfDays={n}' + (f'&dimension1={dim}' if dim else '')
+              req = urllib.request.Request(url, headers={'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json'})
+              try:
+                  with urllib.request.urlopen(req, timeout=60) as r:
+                      return json.load(r)
+              except urllib.error.HTTPError as e:
+                  if e.code == 429:
+                      calls[uday] = BUDGET
+                      raise RuntimeError('budget')
+                  sys.exit(f'Clarity said {e.code}: {e.read()[:300]!r}. 401/403 = token wrong or expired.')
+
+          def nm(s):
+              return re.sub(r'[^a-z]', '', str(s or '').lower())
+
+          def info(raw, name):
+              for m in raw if isinstance(raw, list) else []:
+                  if nm(m.get('metricName')) == nm(name) and isinstance(m.get('information'), list):
+                      return m['information']
+              return []
+
+          def num(v):
+              try:
+                  return float(str(v).replace(',', ''))
+              except Exception:
+                  return 0.0
+
+          def norm(raw):
+              """Clarity's answer -> plain totals that can be added and subtracted."""
+              s = b = u = 0.0
+              for r in info(raw, 'Traffic'):
+                  s += num(r.get('totalSessionCount')); b += num(r.get('totalBotSessionCount'))
+                  u += num(r.get('distinctUserCount', r.get('distantUserCount')))
+              v = s - b if 0 < b < s else s
+              e = (info(raw, 'EngagementTime') or [{}])[0]
+              titles, pages = {}, {}
+              for r in info(raw, 'PageTitle'):
+                  k = r.get('name') or r.get('pageTitle') or r.get('value')
+                  if k and not re.search(r'·\s*U\s+[0-9a-f]{10}$', k):
+                      titles[k] = titles.get(k, 0) + num(r.get('sessionsCount'))
+              for r in info(raw, 'PopularPages'):
+                  k = r.get('url')
+                  if k:
+                      pages[k] = pages.get(k, 0) + num(r.get('visitsCount'))
+              return {'v': v, 'u': u, 'tt': num(e.get('totalTime')) * v, 'at': num(e.get('activeTime')) * v, 'titles': titles, 'pages': pages}
+
+          def sub(a, b):
+              """the 24 hours covered by a but not by b (a = longer window)"""
+              out = {k: max(0.0, a[k] - b[k]) for k in ('v', 'tt', 'at')}
+              out['titles'] = {k: max(0.0, a['titles'][k] - b['titles'].get(k, 0)) for k in a['titles']}
+              out['pages'] = {k: max(0.0, a['pages'][k] - b['pages'].get(k, 0)) for k in a['pages']}
+              ratio = (b['u'] / b['v']) if b['v'] else 1.0
+              est = max(a['u'] - b['u'], out['v'] * ratio)
+              out['u'] = min(out['v'], est) if out['v'] else 0.0
+              return out
+
+          def scale(x, f):
+              return {'v': x['v'] * f, 'u': x['u'] * f, 'tt': x['tt'] * f, 'at': x['at'] * f,
+                      'titles': {k: v * f for k, v in x['titles'].items()}, 'pages': {k: v * f for k, v in x['pages'].items()}}
+
+          def add(day, x):
+              d = day or {'v': 0, 'u': 0, 'tt': 0, 'at': 0, 'titles': {}, 'pages': {}}
+              for k in ('v', 'u', 'tt', 'at'):
+                  d[k] = d.get(k, 0) + x[k]
+              d['u'] = min(d['u'], d['v'])
+              for k in ('titles', 'pages'):
+                  for n, c in x[k].items():
+                      d[k][n] = d[k].get(n, 0) + c
+              return d
+
+          def to_raw(d):
+              """same shape as Clarity's answer, so Annexa reads saved days and live figures the same way"""
+              v = round(d['v']); u = min(v, max(1 if v else 0, round(d['u'])))
+              return [
+                  {'metricName': 'Traffic', 'information': [{'totalSessionCount': v, 'totalBotSessionCount': 0, 'distinctUserCount': u}]},
+                  {'metricName': 'EngagementTime', 'information': [{'totalTime': round(d['tt'] / v) if v else 0, 'activeTime': round(d['at'] / v) if v else 0}]},
+                  {'metricName': 'PageTitle', 'information': [{'name': k, 'sessionsCount': round(c)} for k, c in sorted(d['titles'].items(), key=lambda z: -z[1]) if round(c) > 0]},
+                  {'metricName': 'PopularPages', 'information': [{'url': k, 'visitsCount': round(c)} for k, c in sorted(d['pages'].items(), key=lambda z: -z[1]) if round(c) > 0]},
+              ]
+
+          # ---------- should this run fetch at all? ----------
+          last = data.get('live', {}).get('fetched')
+          if EVENT == 'schedule' and last:
+              gap_live = (NOW - dt.datetime.fromisoformat(last)).total_seconds() / 3600
+              if gap_live < SPACING_H:
+                  print(f'Last refresh {gap_live:.1f} h ago — nothing to do this hour.'); sys.exit(0)
+          if left() <= 0:
+              print('All 10 Clarity calls for today are used — next refresh after midnight UTC.'); sys.exit(0)
+
+          # ---------- live: last 24 hours ----------
+          live = call(1)
+          data['live'] = {'raw': live, 'fetched': NOW.isoformat(timespec='minutes')}
+          N = {1: norm(live)}
+
+          # ---------- history: every hour since the last saved point is added to the days it belongs to ----------
+          cur = data.get('cursor')
+          cur = dt.datetime.fromisoformat(cur) if cur else NOW - dt.timedelta(hours=72)   # first run: fill in the last 3 days
+          gap = (NOW - cur).total_seconds() / 3600
+          saved = []
+          if gap >= 24:
+              need = min(3, math.ceil(gap / 24))
+              for n in range(2, need + 1):
+                  try:
+                      N[n] = norm(call(n))
+                  except RuntimeError:
+                      break
+              have = max(N)
+              covered = 0.0
+              for k in range(1, have + 1):                      # window k = from (k) days ago to (k-1) days ago
+                  w = N[1] if k == 1 else sub(N[k], N[k - 1])
+                  hours = min(24.0, gap - (k - 1) * 24)
+                  if hours <= 0:
+                      break
+                  f = hours / 24
+                  end = NOW - dt.timedelta(hours=(k - 1) * 24)
+                  mid = end - dt.timedelta(hours=hours / 2)
+                  lab = mid.date().isoformat()
+                  d = data['days'].get(lab, {}).get('n')
+                  data['days'][lab] = {'n': add(d, scale(w, f))}
+                  covered += hours
+                  saved.append(f'{lab} ({hours:.0f} h)')
+              data['cursor'] = NOW.isoformat(timespec='minutes')   # anything older than 3 days is beyond Clarity's reach
+          for lab, d in data['days'].items():
+              if 'n' in d:
+                  d['raw'] = to_raw(d['n'])
+          keep = sorted(data['days'])[-400:]
           data['days'] = {k: data['days'][k] for k in keep}
-          data['updated'] = now.isoformat(timespec='minutes')
-          json.dump(data, open(path, 'w', encoding='utf8'), separators=(',', ':'))
-          print('People seen in the last 24 hours:', len(seen_today), '| all time:', len(users))
-          print('Saved live figures', '(and the day ' + yday + ')' if yday in data['days'] and data['days'][yday]['fetched'] == data['live']['fetched'] else '')
+
+          # ---------- unique people: each person's scrambled code arrives as the campaign of their visits ----------
+          if (data.get('users_checked') != NOW.date().isoformat() or not data.get('users')) and left() > 2:
+              try:
+                  camp = call(3, 'Campaign')
+                  found = set()
+                  for m in camp if isinstance(camp, list) else []:
+                      for r in m.get('information') or []:
+                          for k, val in r.items():
+                              if isinstance(val, str):
+                                  val = val.strip().lower()
+                                  if CODE.match(val):
+                                      found.add(val)
+                                  mm = re.search(r'utm_campaign=([0-9a-f]{10})', val)
+                                  if mm:
+                                      found.add(mm.group(1))
+                  for c in found:
+                      data['users'].setdefault(c, NOW.date().isoformat())
+                  data['users_checked'] = NOW.date().isoformat()
+                  print('People codes seen in the last 3 days:', len(found))
+              except RuntimeError:
+                  pass
+          # codes that show up in the normal answer as well (address with ?utm_campaign=)
+          for r in info(live, 'PopularPages'):
+              mm = re.search(r'utm_campaign=([0-9a-f]{10})', str(r.get('url', '')))
+              if mm:
+                  data['users'].setdefault(mm.group(1), NOW.date().isoformat())
+
+          data['updated'] = NOW.isoformat(timespec='minutes')
+          json.dump(data, open(PATH, 'w', encoding='utf8'), separators=(',', ':'))
+          print('Live figures refreshed.', 'History added:', ', '.join(saved) if saved else 'none (next after 24 h)', f'| Clarity calls today: {calls.get(uday, 0)}/10 | people all time: {len(data["users"])}')
+
           PY
 
       - name: Save to the repository
