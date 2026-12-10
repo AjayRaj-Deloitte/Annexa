@@ -199,6 +199,7 @@ jobs:
           if (data.get('users_checked') != NOW.date().isoformat() or not data.get('users')) and left() > 2:
               try:
                   camp = call(3, 'Campaign')
+                  data['campaign_check'] = {'at': NOW.isoformat(timespec='minutes'), 'answer': [{'metricName': m.get('metricName'), 'information': (m.get('information') or [])[:15]} for m in (camp if isinstance(camp, list) else []) if m.get('metricName') in ('Traffic', 'PopularPages', 'PageTitle')]}
                   found = set()
                   for m in camp if isinstance(camp, list) else []:
                       for r in m.get('information') or []:
